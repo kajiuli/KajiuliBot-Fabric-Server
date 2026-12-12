@@ -23,7 +23,6 @@ dependencies {
     modImplementation("net.fabricmc.fabric-api:fabric-api:$fabricApiVersion")
 
     implementation(project(":server-AdapterCommon"))
-    include(project(":server-AdapterCommon")) { isTransitive = false }
     implementation(kotlin("stdlib"))
 }
 
@@ -47,12 +46,21 @@ tasks.processResources {
     filesMatching("fabric.mod.json") { expand("version" to pluginVersion) }
 }
 
+// 只把 AdapterCommon（连带 common-Bot）及其第三方依赖打进 jar；
+// Minecraft 本体与 loom 注入的 minecraftLibraries 完全不参与，避免同名类抢加载。
+val bundle: Configuration by configurations.creating
+dependencies {
+    bundle(project(":server-AdapterCommon"))
+}
+
 tasks.shadowJar {
     archiveClassifier.set("shadow")
-    // Fabric 端已提供，不进包
-    dependencies {
-        exclude(dependency("net.fabricmc:.*"))
-    }
+    configurations = listOf(bundle)
+    isZip64 = true
+    // 双保险：即使依赖里带进来也不打
+    exclude("net/fabricmc/**", "net/minecraft/**", "com/mojang/**")
+    mergeServiceFiles()
+    exclude("META-INF/*.SF", "META-INF/*.DSA", "META-INF/*.RSA")
 }
 
 tasks.remapJar {

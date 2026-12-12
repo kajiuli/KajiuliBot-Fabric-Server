@@ -14,9 +14,10 @@ import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents
 import net.fabricmc.fabric.api.message.v1.ServerMessageEvents
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents
 import net.fabricmc.loader.api.FabricLoader
-import net.minecraft.command.CommandSource
 import net.minecraft.server.MinecraftServer
 import net.minecraft.server.command.CommandManager
+import net.minecraft.server.command.CommandOutput
+import net.minecraft.server.command.ServerCommandSource
 import net.minecraft.text.Text
 import java.io.File
 import java.util.concurrent.CompletableFuture
@@ -126,7 +127,9 @@ class KajiuliFabric : DedicatedServerModInitializer, HuHoBot {
     override fun submitAsync(task: Runnable): Cancelable {
         val future = CompletableFuture.runAsync(task)
         return object : Cancelable {
-            override fun cancel() = future.cancel(true)
+            override fun cancel() {
+                future.cancel(true)
+            }
         }
     }
 
@@ -165,47 +168,81 @@ class KajiuliFabric : DedicatedServerModInitializer, HuHoBot {
     override fun log_warning(msg: String) = println("[KajiuliBot] [警告] $msg")
     override fun log_error(msg: String) = System.err.println("[KajiuliBot] [错误] $msg")
 
-    /** 服务端侧执行命令时用的静默 CommandSource：把回执/错误全部收进 buffer。 */
-    internal fun captureSource(buffer: StringBuilder): CommandSource {
+    /**
+     * 执行命令用的 CommandSource：把回执和报错全部收进 buffer。
+     *
+     * 1.21.8 的 `executeWithPrefix` 没有返回值，所以成功与否只能看输出内容
+     * （[FAILURE_PATTERNS] 命中即判失败），和 Spigot 端 ConsoleCapture 保持同一套判定。
+     */
+    internal fun captureSource(buffer: StringBuilder): ServerCommandSource {
         val srv = server ?: throw IllegalStateException("服务器尚未启动")
-        return object : CommandSource {
-            override fun sendFeedback(feedback: Supplier<Text>) {
-                val line = feedback.get().string
+        val output = object : CommandOutput {
+            override fun sendMessage(message: Text) {
+                val line = message.string
                 if (line.isNotBlank()) buffer.append(line).append('\n')
             }
 
-            override fun sendError(error: Supplier<Text>) {
-                val line = error.get().string
-                if (line.isNotBlank()) buffer.append("[ERROR] ").append(line).append('\n')
-            }
-
-            override fun getServer(): MinecraftServer = srv
+            override fun shouldReceiveFeedback(): Boolean = true
+            override fun shouldTrackOutput(): Boolean = true
             override fun shouldBroadcastConsoleToOps(): Boolean = false
         }
+        return srv.commandSource.withOutput(output)
     }
 }
 
 private class FabricExecution(private val plugin: KajiuliFabric) : HExecution {
     private val buffer = StringBuilder()
+    private var receipt: String = ""
 
-    override fun getRawString(): String = buffer.toString()
+    override fun getRawString(): String = receipt
 
     override fun execute(command: String): CompletableFuture<HExecution> {
         val future = CompletableFuture<HExecution>()
+        val cleaned = command.removePrefix("/").trim()
         plugin.submit {
             try {
                 buffer.setLength(0)
                 val srv = plugin.server ?: throw IllegalStateException("服务器尚未启动")
-                val ok = srv.commandManager.executeWithPrefix(
-                    plugin.captureSource(buffer),
-                    command.removePrefix("/")
-                )
-                if (!ok && buffer.isEmpty()) buffer.append("命令未被执行（不存在或没有权限）")
+                srv.commandManager.executeWithPrefix(plugin.captureSource(buffer), cleaned)
+
+                val lines = buffer.toString().lines().map { it.trim() }.filter { it.isNotEmpty() }
+                val failure = lines.firstOrNull { line ->
+                    FAILURE_PATTERNS.any { it.containsMatchIn(line) }
+                }
+                receipt = if (failure != null) {
+                    "执行失败：$failure（命令：/$cleaned）"
+                } else {
+                    val extra = lines.takeIf { it.isNotEmpty() }?.joinToString(" ")?.take(200)
+                    if (extra.isNullOrBlank()) "执行成功：/$cleaned" else "执行成功：/$cleaned\n$extra"
+                }
                 future.complete(this)
             } catch (error: Throwable) {
-                future.completeExceptionally(error)
+                receipt = "执行失败：${error.message ?: error.javaClass.simpleName}（命令：/$cleaned）"
+                future.complete(this)
             }
         }
         return future
+    }
+
+    private companion object {
+        /** 命中即判失败的输出特征，覆盖原版英文与常见中文报错。 */
+        val FAILURE_PATTERNS = listOf(
+            Regex("unknown or incomplete command", RegexOption.IGNORE_CASE),
+            Regex("unknown command", RegexOption.IGNORE_CASE),
+            Regex("incorrect argument", RegexOption.IGNORE_CASE),
+            Regex("player .* not found", RegexOption.IGNORE_CASE),
+            Regex("no player was found", RegexOption.IGNORE_CASE),
+            Regex("that player does not exist", RegexOption.IGNORE_CASE),
+            Regex("usage:", RegexOption.IGNORE_CASE),
+            Regex("you do not have permission", RegexOption.IGNORE_CASE),
+            Regex("未知", RegexOption.IGNORE_CASE),
+            Regex("不存在", RegexOption.IGNORE_CASE),
+            Regex("不在线", RegexOption.IGNORE_CASE),
+            Regex("无法", RegexOption.IGNORE_CASE),
+            Regex("失败", RegexOption.IGNORE_CASE),
+            Regex("参数", RegexOption.IGNORE_CASE),
+            Regex("用法", RegexOption.IGNORE_CASE),
+            Regex("没有权限", RegexOption.IGNORE_CASE)
+        )
     }
 }
